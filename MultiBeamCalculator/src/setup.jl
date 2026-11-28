@@ -131,6 +131,8 @@ function structure_factor(hkl, energy_center; element = :Si,
             8.2626997
         elseif hkl == (1,1,1)
             10.702846
+        elseif hkl == (2,2,2)
+            8.020314083307321
         elseif hkl in ((2,2,0), (2,0,2), (0,2,2))
             8.8399534
         elseif hkl in ((4,0,0), (0,4,0), (0,0,4))

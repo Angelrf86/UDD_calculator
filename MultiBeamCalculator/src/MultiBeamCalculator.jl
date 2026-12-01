@@ -18,6 +18,8 @@ include("elements.jl")
 using FFTW: FFTW
 using cuFFT: cuFFT
 using AbstractFFTs: fft, plan_ifft, fftshift, fftshift!
+using OrdinaryDiffEqBDF: FBDF, ODEFunction, ODEProblem, solve, SciMLBase
+using SparseArrays: sparse
 include("setup.jl")
 include("ModelStrainTest.jl")
 include("simplify.jl")

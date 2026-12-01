@@ -20,11 +20,12 @@ using cuFFT: cuFFT
 using AbstractFFTs: fft, plan_ifft, fftshift, fftshift!
 include("setup.jl")
 include("ModelStrainTest.jl")
+include("simplify.jl")
 
 using DimensionalData: DimArray, X, Y, Ti
 using LinearAlgebra: LinearAlgebra as LA, mul!
 using Statistics: mean
-using CUDACore: CuArray
+using CUDACore: CUDACore, CuArray
 using StaticArrays: SMatrix
 using KernelAbstractions: KernelAbstractions as KA, @kernel, @index
 using ProgressMeter: Progress, next!

@@ -1,10 +1,9 @@
 # Contains re-useable buffers for the simulation
-struct LaueSimBuffers{ComplexVec, ComplexTensor, FloatVec, FloatTensor, Plan}
+struct LaueSimBuffers{ComplexVec, ComplexTensor, FloatVec, Plan}
     R_00_S0::ComplexTensor
     R_0H_S0::ComplexTensor
     r_s_g::ComplexTensor
     scratch::ComplexTensor
-    alfa::FloatTensor
     ifftplan::Plan
 
     Gaussian_kx::ComplexVec
@@ -17,7 +16,6 @@ function LaueSimBuffers(shape; ArrayT=CuArray, ComplexT=ComplexF64, FloatT=Float
     R_0H_S0 = similar(R_00_S0)
     r_s_g = similar(R_00_S0)
     scratch = similar(R_00_S0)
-    alfa = ArrayT{FloatT, 3}(undef, shape)
     ifftplan = plan_ifft(r_s_g)
 
     Gaussian_kx = ArrayT{ComplexT, 1}(undef, shape[1])
@@ -25,7 +23,7 @@ function LaueSimBuffers(shape; ArrayT=CuArray, ComplexT=ComplexF64, FloatT=Float
     k0_Theta = ArrayT{FloatT, 1}(undef, shape[3])
 
     buffers = LaueSimBuffers(R_00_S0, R_0H_S0, r_s_g,
-                         scratch, alfa, ifftplan,
+                         scratch, ifftplan,
                          Gaussian_kx, Gaussian_ky, k0_Theta)
 end
 
@@ -35,6 +33,9 @@ struct BraggSimBuffers{ComplexVec, ComplexTensor, ComplexBraggTensor, FloatVec, 
     r_s_g::ComplexTensor
     scratch::ComplexTensor
     M::ComplexBraggTensor
+    # log(det(M)), accumulated over the layers (adjusted for the per-layer
+    # rescaling of M, see compute_M_bragg!())
+    log_det_M::ComplexTensor
     alfa::FloatTensor
     ifftplan::Plan
 
@@ -53,6 +54,7 @@ function BraggSimBuffers(shape, bragg_matrix_shape; ArrayT=CuArray, ComplexT=Com
     fill!(M, zero(ComplexT))
     M_tmp = similar(M)
     fill!(M_tmp, one(ComplexT))
+    log_det_M = similar(R_00_S0)
 
     alfa = ArrayT{FloatT, 3}(undef, shape)
     ifftplan = plan_ifft(r_s_g)
@@ -61,64 +63,147 @@ function BraggSimBuffers(shape, bragg_matrix_shape; ArrayT=CuArray, ComplexT=Com
     Gaussian_ky = ArrayT{ComplexT, 1}(undef, shape[2])
     k0_Theta = ArrayT{FloatT, 1}(undef, shape[3])
 
-    buffers = BraggSimBuffers(R_00_S0, R_0H_S0, r_s_g, scratch, M,
+    buffers = BraggSimBuffers(R_00_S0, R_0H_S0, r_s_g, scratch, M, log_det_M,
                               alfa, ifftplan,
                               Gaussian_kx, Gaussian_ky, k0_Theta)
 end
 
 const default_buffers = Ref{Union{LaueSimBuffers, BraggSimBuffers}}()
 
-@kernel function compute_r!(i_layers, b, @Const(alfa), Chi_0_Cx, q, Thickness,
-                            Chi_0_factor, Chi_h_n_factor, k0_Bragg_gam_factor,
-                            # These arguments will be modified
-                            R_00_S0, R_0H_S0)
-    i = @index(Global, Linear)
+# Per-layer constants for laue_layers!(), precomputed on the host. With
+# kz = sqrt(k0_Theta^2 - kx^2 - ky^2), the deviation parameter of a layer is
+#   y = u * ky + v * kz + w
+# (y = 0.5 * (b * alfa + Chi_0_Cx * (1 - b)) with alfa from compute_alfa!()).
+struct LaueLayer{T <: AbstractFloat}
+    u::T
+    v::T
+    # Half the phase factor, k0_Bragg / gam_0 * Thickness / 2
+    hk::T
+    w::Complex{T}
+    q::Complex{T}
+    # im * hk * Chi_0_Cx
+    a0::Complex{T}
+    # Chi_h_n_Cx * P, and q / (Chi_h_n_Cx * P)
+    Cinv::Complex{T}
+    qC::Complex{T}
+end
 
-    y_i = @inbounds 0.5 * (b * alfa[i] + Chi_0_factor)
-    q_y_sqrt_i = sqrt(q + y_i^2)
+# cos(z) and sin(z) for complex z = a + ib, from the real sincos(a), cosh(b) and
+# sinh(b), which map to CUDA's libdevice functions on the GPU. Base's complex
+# cos() and sin() each compute all of these separately, and are much slower
+# in the kernel.
+@inline function complex_cos_sin(z::Complex)
+    a, b = reim(z)
+    sa, ca = sincos(a)
+    ch, sh = cosh(b), sinh(b)
+    return Complex(ca * ch, -sa * sh), Complex(sa * ch, ca * sh)
+end
 
-    R2_i = (-y_i + q_y_sqrt_i) * Chi_h_n_factor
-    R1_i = (-y_i - q_y_sqrt_i) * Chi_h_n_factor
+# Backend for laue_layers!(). Base's sqrt(::Complex) is too big for Julia's
+# inliner, and in a CUDA kernel the non-inlined call is about twice as slow
+# (it returns its result through local memory). With always_inline=true the GPU
+# compiler inlines everything into the kernel, which makes the whole Laue
+# simulation ~1.4x faster. Other backends are used as they are.
+inlining_backend(backend) = backend
+inlining_backend(::CUDACore.CUDABackend) = CUDACore.CUDABackend(; always_inline=true)
 
-    x_1 = 0.5 * (Chi_0_Cx + (-y_i + q_y_sqrt_i))
-    x_2 = 0.5 * (Chi_0_Cx + (-y_i - q_y_sqrt_i))
-    expX1_i = exp(1im * k0_Bragg_gam_factor * x_1 * Thickness)
-    expX2_i = exp(1im * k0_Bragg_gam_factor * x_2 * Thickness)
+# Transfer-matrix recursion through the layers first_layer:last_layer for every
+# element (kx, ky, energy step) of R_00_S0/R_0H_S0. The amplitudes stay in
+# registers for all layers of the launch, so there's only one read and write
+# of R_00_S0/R_0H_S0 per launch rather than per layer.
+#
+# The layer matrix in terms of s = sqrt(q + y^2), phi = hk * s,
+# E = exp(im * hk * (Chi_0_Cx - y)), C = 1 / (Chi_h_n_Cx * P) and
+# S = sin(phi) / s is:
+#   E * [cos(phi) - im*y*S   -im*S/C           ]
+#       [-im*q*C*S           cos(phi) + im*y*S ]
+# This is the same as the original expression with R1/R2 and exp(X1/X2), but
+# doesn't depend on the sign of s and is better conditioned for small s. The
+# scalar factor E is accumulated as a sum of logs and applied once at the end.
+@kernel function laue_layers!(R_00_S0, R_0H_S0,
+                              @Const(layers), @Const(K2),
+                              @Const(kx_array), @Const(ky_array),
+                              first_layer, last_layer)
+    I = @index(Global, Cartesian)
+    kx = @inbounds kx_array[I[1]]
+    ky = @inbounds ky_array[I[2]]
+    it = I[3]
+    r2 = kx * kx + ky * ky
 
-    # Multiplication is faster than division, so we take the reciprocal of
-    # the difference here and multiply with that instead of doing divisions
-    # by the difference.
-    R_diff_recip = 1 / (R2_i - R1_i)
-    if i_layers == 1
-        @inbounds R_00_S0[i] = (R2_i * expX1_i - R1_i * expX2_i) * R_diff_recip
-        @inbounds R_0H_S0[i] = R2_i * R1_i * (expX1_i - expX2_i) * R_diff_recip
+    T = eltype(R_00_S0)
+    if first_layer == 1
+        R00 = one(T)
+        R0H = zero(T)
     else
-        @inbounds old_00 = R_00_S0[i]
-        @inbounds old_0H = R_0H_S0[i]
-
-        @inbounds R_00_S0[i] = (((R2_i * expX1_i - R1_i * expX2_i) * R_diff_recip) * old_00 +
-                                ((expX2_i - expX1_i)               * R_diff_recip) * old_0H)
-        @inbounds R_0H_S0[i] = ((R2_i * R1_i * (expX1_i - expX2_i) * R_diff_recip) * old_00 +
-                                ((R2_i * expX2_i - R1_i * expX1_i) * R_diff_recip) * old_0H)
+        R00 = @inbounds R_00_S0[I]
+        R0H = @inbounds R_0H_S0[I]
     end
+    logE = zero(T)
+
+    for l in first_layer:last_layer
+        p = @inbounds layers[l]
+        kz = sqrt(@inbounds(K2[l, it]) - r2)
+        y = p.w + (p.u * ky + p.v * kz)
+
+        s = sqrt(p.q + y * y)
+        cphi, sphi = complex_cos_sin(p.hk * s)
+        # sin(phi) / s, with the limit hk for s -> 0
+        # (multiplying by conj(s) / abs2(s) rather than dividing by s avoids
+        # Base's slower complex division)
+        abs2_s = abs2(s)
+        S = iszero(abs2_s) ? T(p.hk) : sphi * conj(s) * (1 / abs2_s)
+        logE += p.a0 - im * p.hk * y
+
+        iyS = im * y * S
+        iS = im * S
+        new00 = (cphi - iyS) * R00 - (iS * p.Cinv) * R0H
+        new0H = (cphi + iyS) * R0H - (iS * p.qC) * R00
+        R00 = new00
+        R0H = new0H
+    end
+
+    E = exp(logE)
+    @inbounds R_00_S0[I] = E * R00
+    @inbounds R_0H_S0[I] = E * R0H
 end
 
 @kernel function compute_M_bragg!(i_layers, end_layer, b, @Const(alfa), Chi_0_Cx, q, Thickness,
                                   Chi_0_factor, Chi_h_n_factor, k0_Bragg_gam_factor,
                                   # These arguments will be modified
-                                  M)
+                                  M, log_det_M)
     i = @index(Global, Cartesian)
 
     y_i = 0.5 * (b * alfa[i] + Chi_0_factor)
-    q_y_sqrt_i = sqrt(q + y_i^2)
+    # complex() so that we get the imaginary root rather than NaN when q + y^2
+    # is a negative real number. That happens inside the Darwin band when
+    # absor=false (real susceptibilities), because q < 0 in Bragg geometry.
+    q_y_sqrt_i = sqrt(complex(q + y_i^2))
 
     R2_i = (-y_i - q_y_sqrt_i) * Chi_h_n_factor
     R1_i = (-y_i + q_y_sqrt_i) * Chi_h_n_factor
 
     x_1 = 0.5 * (Chi_0_Cx + (-y_i + q_y_sqrt_i))
     x_2 = 0.5 * (Chi_0_Cx + (-y_i - q_y_sqrt_i))
-    expX1_i = exp(1im * k0_Bragg_gam_factor * x_1 * Thickness)
-    expX2_i = exp(1im * k0_Bragg_gam_factor * x_2 * Thickness)
+    logX1_i = 1im * k0_Bragg_gam_factor * x_1 * Thickness
+    logX2_i = 1im * k0_Bragg_gam_factor * x_2 * Thickness
+
+    # Inside the Darwin band one of the modes grows exponentially with depth,
+    # and for thick crystals (~2 mm for Si 220 at 9 keV) its exponential
+    # overflows. So we divide this layer's matrix by the larger of the two
+    # exponentials, c = exp(logX_scale), which keeps the entries of M of order
+    # 1. That doesn't change R_0H = -M21/M22, but see below for R_00.
+    logX_scale = real(logX1_i) >= real(logX2_i) ? logX1_i : logX2_i
+    expX1_i = exp(logX1_i - logX_scale)
+    expX2_i = exp(logX2_i - logX_scale)
+
+    # The forward amplitude is det(M) / M22 (see bragg_strain()). The
+    # determinant of the unscaled layer matrix is exp(logX1_i + logX2_i), and
+    # the determinant of the product is the product of the determinants.
+    # Dividing the layer matrix by c divides M22 by c but det(M) by c^2, so to
+    # get the right ratio with the scaled M22 we accumulate log(det / c) =
+    # logX1_i + logX2_i - logX_scale, i.e. the log of the smaller exponential.
+    log_det_previous = i_layers == end_layer ? zero(eltype(log_det_M)) : log_det_M[i]
+    log_det_M[i] = log_det_previous + logX1_i + logX2_i - logX_scale
 
     # Multiplication is faster than division, so we take the reciprocal of
     # the difference here and multiply with that instead of doing divisions
@@ -133,7 +218,9 @@ end
         # Identity matrix
         SMatrix{2, 2, eltype(M)}(LA.I)
     else
-        SMatrix{2, 2}(@view M[:, :, i])
+        # Build from scalars rather than a view, which would need a runtime
+        # size check that the POCL (CPU) backend can't compile.
+        SMatrix{2, 2}(M[1, 1, i], M[2, 1, i], M[1, 2, i], M[2, 2, i])
     end
     M[1, 1, i] = M_previous[1, 1] * M_11 + M_previous[1, 2] * M_21
     M[1, 2, i] = M_previous[1, 1] * M_12 + M_previous[1, 2] * M_22
@@ -210,6 +297,7 @@ function laue_strain(
     ArrayT=CuArray,
     max_layers=Inf,
     plane::Union{Vector{Symbol}, Symbol}=[:forward, :diffracted],
+    layers_per_launch=32,
     buffers_ref=default_buffers, progressbar=true)
     if plane isa Symbol
         plane = [plane]
@@ -255,16 +343,17 @@ function laue_strain(
     copy!(buffers.Gaussian_ky, beam.Gaussian_ky)
 
     backend = KA.get_backend(buffers.R_00_S0)
-    r_kernel! = compute_r!(backend)
-    alfa_kernel! = compute_alfa!(backend)
+    layers_kernel! = laue_layers!(inlining_backend(backend))
     r_s_g_kernel! = precompute_r_s_g!(backend)
-    k0_theta_kernel! = compute_k0_theta!(backend)
 
     end_layer = Int(min(layers, max_layers))
-    p = Progress(end_layer; enabled=progressbar == true, showspeed=true)
-    if progressbar isa Base.RefValue
-        progressbar[] = p
-    end
+
+    # Precompute the per-layer constants on the host. K2[l, i] is k0_Theta^2
+    # for layer l and energy step i.
+    layer_params = Vector{LaueLayer{Float64}}(undef, end_layer)
+    K2 = Matrix{Float64}(undef, end_layer, N_Step)
+    k0_Theta = Vector{Float64}(undef, N_Step)
+    i_Theta = 1:N_Step
 
     for i_layers in 1:end_layer
         #Crystal parameters
@@ -306,7 +395,7 @@ function laue_strain(
 
         b = gam_0 / gam_H
 
-        m_d = ArrayT([0, cos(Ang_asy)/d_hkl, sin(Ang_asy)/d_hkl])
+        m_d = (0, cos(Ang_asy)/d_hkl, sin(Ang_asy)/d_hkl)
 
         q = b * Chi_h_Cx * Chi_h_n_Cx * abs(P)^2
 
@@ -335,18 +424,12 @@ function laue_strain(
                             [0 -cos(Theta_Bragg_Asy) -sin(Theta_Bragg_Asy)]
                             [0 sin(Theta_Bragg_Asy)  -cos(Theta_Bragg_Asy)]]
         end
-        Matrix_Bragg = ArrayT(Matrix_Bragg)
 
-        # Vectorized version of the code
-        i_Theta = 1:N_Step
-
-        Theta_De = @. Theta_Initial + (Steps_De_Theta * i_Theta)
-        Theta = @. Theta_De * pi / 180 - Ang_asy #Back to rad
+        Theta = @. (Theta_Initial + (Steps_De_Theta * i_Theta)) * pi / 180 - Ang_asy #Back to rad
 
         #Calculation of the Energy for each angle
-        WaveL = ArrayT(@. 2 * d_hkl * sin(Theta))
-
-        @. buffers.k0_Theta = 2 * pi / WaveL
+        @. k0_Theta = 2 * pi / (2 * d_hkl * sin(Theta))
+        @views @. K2[i_layers, :] = k0_Theta^2
 
         # Both perpendicular and parallel strain
         if all(Theta .> Theta_Bragg)
@@ -359,21 +442,46 @@ function laue_strain(
 
         d_hkl_factor = 1 / d_hkl^2
         k0_Bragg_factor = 4pi^2 / k0_Bragg^2
-        alfa_kernel!(Matrix_Bragg, beam.kx_array, beam.ky_array, buffers.k0_Theta,
-                     m_d, alfa_strain_constant,
-                     d_hkl_factor, k0_Bragg_factor,
-                     buffers.alfa, ndrange=size(buffers.alfa))
 
-        # Precompute some factors
-        Chi_0_factor = Chi_0_Cx * (1 - b)
-        Chi_h_n_factor = 1 / (Chi_h_n_Cx * P)
-        k0_Bragg_gam_factor = k0_Bragg / gam_0
-        r_kernel!(i_layers, b, buffers.alfa, Chi_0_Cx, q, Thickness,
-                  Chi_0_factor, Chi_h_n_factor, k0_Bragg_gam_factor,
-                  buffers.R_00_S0, buffers.R_0H_S0,
-                  ndrange=size(buffers.R_00_S0))
+        # alfa (see compute_alfa!()) is
+        #   (2 * alfa_beam + d_hkl_factor) * k0_Bragg_factor + alfa_strain_constant
+        # with alfa_beam = (m_d' * Matrix_Bragg * [kx, ky, kz]) / 2pi, and
+        # y = 0.5 * (b * alfa + Chi_0_Cx * (1 - b)). The kx coefficient of
+        # alfa_beam is always zero because m_d[1] == Matrix_Bragg[2:3, 1] == 0.
+        ky_coeff = (m_d[2] * Matrix_Bragg[2, 2] + m_d[3] * Matrix_Bragg[3, 2]) / 2pi
+        kz_coeff = (m_d[2] * Matrix_Bragg[2, 3] + m_d[3] * Matrix_Bragg[3, 3]) / 2pi
+        u = b * k0_Bragg_factor * ky_coeff
+        v = b * k0_Bragg_factor * kz_coeff
+        w = 0.5 * (b * (d_hkl_factor * k0_Bragg_factor + alfa_strain_constant) + Chi_0_Cx * (1 - b))
+
+        hk = k0_Bragg / gam_0 * Thickness / 2
+        Cinv = Chi_h_n_Cx * P
+        layer_params[i_layers] = LaueLayer{Float64}(u, v, hk, w, q, im * hk * Chi_0_Cx,
+                                                    Cinv, q / Cinv)
+    end
+
+    # k0_Theta of the last layer is used for the post-processing below
+    copy!(buffers.k0_Theta, k0_Theta)
+    layers_dev = ArrayT(layer_params)
+    K2_dev = ArrayT(K2)
+    kx_dev = ArrayT(beam.kx_array)
+    ky_dev = ArrayT(beam.ky_array)
+
+    # Process the layers in chunks of layers_per_launch so that we can update
+    # the progress bar
+    p = Progress(end_layer; enabled=progressbar == true, showspeed=true)
+    if progressbar isa Base.RefValue
+        progressbar[] = p
+    end
+
+    for first_layer in 1:layers_per_launch:end_layer
+        last_layer = min(first_layer + layers_per_launch - 1, end_layer)
+        layers_kernel!(buffers.R_00_S0, buffers.R_0H_S0,
+                       layers_dev, K2_dev, kx_dev, ky_dev,
+                       first_layer, last_layer;
+                       ndrange=size(buffers.R_00_S0))
         KA.synchronize(backend)
-        next!(p)
+        next!(p; step=last_layer - first_layer + 1)
     end
 
     ħ = 4.13566733e-15
@@ -636,14 +744,23 @@ function bragg_strain(
         M_kernel!(i_layers, end_layer,
                   b, buffers.alfa, Chi_0_Cx, q, Thickness,
                   Chi_0_factor, Chi_h_n_factor, k0_Bragg_gam_factor,
-                  buffers.M,
+                  buffers.M, buffers.log_det_M,
                   ndrange=size(buffers.alfa))
         KA.synchronize(backend)
         next!(p)
     end
 
     @. buffers.R_0H_S0 = -buffers.M[2, 1, :, :, :] / buffers.M[2, 2, :, :, :]
-    @. buffers.R_00_S0 =  buffers.M[1, 1, :, :, :] + buffers.M[1, 2, :, :, :] * buffers.R_0H_S0
+    # The forward amplitude is M11 + M12 * R_0H = (M11 * M22 - M12 * M21) / M22 =
+    # det(M) / M22. Computing it from the matrix elements directly is numerically
+    # unstable: inside the Darwin band one wavefield grows exponentially through
+    # thick layers, so M11 * M22 and M12 * M21 are huge and nearly cancel, and the
+    # result ends up depending on how the crystal is split into layers. Instead
+    # we use the analytic determinant, the product of the layer determinants,
+    # which is accumulated by compute_M_bragg!(). M is rescaled per layer in
+    # compute_M_bragg!() to avoid overflow, and log_det_M accounts for that so
+    # that the scale factors cancel in the ratio.
+    @. buffers.R_00_S0 = exp(buffers.log_det_M) / buffers.M[2, 2, :, :, :]
 
     diffracted_x_profile = nothing
     diffracted_y_profile = nothing
